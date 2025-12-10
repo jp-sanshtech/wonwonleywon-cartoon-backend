@@ -3,9 +3,9 @@ import mongoose from "mongoose";
 import cors from "cors";
 import multer from "multer";
 import dotenv from "dotenv";
-import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
+import jwt from "jsonwebtoken";
+import { S3Client, PutObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import Character from "./models/Character.js";
-import { DeleteObjectCommand } from "@aws-sdk/client-s3";
 
 dotenv.config();
 
@@ -13,34 +13,74 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
-// ----------------------
-// MongoDB Atlas
-// ----------------------
+// ---------------------------------------------------------
+// MongoDB Connection
+// ---------------------------------------------------------
 mongoose
   .connect(process.env.MONGO_URI)
   .then(() => console.log("MongoDB Connected"))
   .catch((err) => console.log("MongoDB Error:", err));
 
-// ----------------------
-// AWS S3 CLIENT (v3)
-// ----------------------
+// ---------------------------------------------------------
+// AWS S3 (v3) Client
+// ---------------------------------------------------------
 const s3 = new S3Client({
-region: process.env.AWS_REGION_IMAGES,
+  region: process.env.AWS_REGION_IMAGES,
   credentials: {
-    accessKeyId: process.env.AWS_ACCESS_KEY_ID,   // FIXED KEY NAME
-    secretAccessKey: process.env.AWS_SECRET_KEY,  // FIXED KEY NAME
+    accessKeyId: process.env.AWS_ACCESS_KEY_ID,
+    secretAccessKey: process.env.AWS_SECRET_KEY,
   },
 });
 
-// ----------------------
-// Multer Memory Storage
-// ----------------------
+// ---------------------------------------------------------
+// Multer Storage (Memory)
+// ---------------------------------------------------------
 const upload = multer({ storage: multer.memoryStorage() });
 
-// =======================================================
-// POST /characters → Upload to S3
-// =======================================================
-app.post("/characters", upload.single("image"), async (req, res) => {
+// ---------------------------------------------------------
+// JWT AUTH MIDDLEWARE
+// ---------------------------------------------------------
+const requireAuth = (req, res, next) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader)
+    return res.status(401).json({ error: "Missing authorization header" });
+
+  const token = authHeader.split(" ")[1];
+  if (!token)
+    return res.status(401).json({ error: "Token missing" });
+
+  try {
+    jwt.verify(token, process.env.JWT_SECRET);
+    next();
+  } catch (err) {
+    return res.status(401).json({ error: "Invalid or expired token" });
+  }
+};
+
+// ---------------------------------------------------------
+// ADMIN LOGIN (JWT)
+// ---------------------------------------------------------
+const ADMIN_USERNAME = process.env.ADMIN_USERNAME;
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD;
+
+app.post("/api/login", (req, res) => {
+  const { username, password } = req.body;
+
+  if (username !== ADMIN_USERNAME || password !== ADMIN_PASSWORD) {
+    return res.status(401).json({ error: "Invalid credentials" });
+  }
+
+  const token = jwt.sign({ username }, process.env.JWT_SECRET, {
+    expiresIn: "7d",
+  });
+
+  res.json({ token });
+});
+
+// ---------------------------------------------------------
+// POST /characters → Upload image to S3 (Protected)
+// ---------------------------------------------------------
+app.post("/characters", requireAuth, upload.single("image"), async (req, res) => {
   try {
     if (!req.file)
       return res.status(400).json({ msg: "Image missing" });
@@ -48,17 +88,16 @@ app.post("/characters", upload.single("image"), async (req, res) => {
     const { name } = req.body;
     const fileName = `${Date.now()}-${req.file.originalname}`;
 
-const params = {
-  Bucket: process.env.AWS_BUCKET_NAME_IMAGES,
-  Key: `product_images/${fileName}`,
-  Body: req.file.buffer,
-  ContentType: req.file.mimetype
-};
-
+    const params = {
+      Bucket: process.env.AWS_BUCKET_NAME_IMAGES,
+      Key: `product_images/${fileName}`,
+      Body: req.file.buffer,
+      ContentType: req.file.mimetype,
+    };
 
     await s3.send(new PutObjectCommand(params));
 
-const imageUrl = `https://${process.env.AWS_BUCKET_NAME_IMAGES}.s3.${process.env.AWS_REGION_IMAGES}.amazonaws.com/product_images/${fileName}`;
+    const imageUrl = `https://${process.env.AWS_BUCKET_NAME_IMAGES}.s3.${process.env.AWS_REGION_IMAGES}.amazonaws.com/product_images/${fileName}`;
 
     const character = await Character.create({
       name,
@@ -73,9 +112,9 @@ const imageUrl = `https://${process.env.AWS_BUCKET_NAME_IMAGES}.s3.${process.env
   }
 });
 
-// =======================================================
-// GET /characters
-// =======================================================
+// ---------------------------------------------------------
+// GET /characters (Public)
+// ---------------------------------------------------------
 app.get("/characters", async (req, res) => {
   try {
     const chars = await Character.find().sort({ createdAt: -1 });
@@ -85,16 +124,17 @@ app.get("/characters", async (req, res) => {
   }
 });
 
-app.delete("/characters/:id", async (req, res) => {
+// ---------------------------------------------------------
+// DELETE /characters/:id (Protected)
+// ---------------------------------------------------------
+app.delete("/characters/:id", requireAuth, async (req, res) => {
   try {
     const char = await Character.findById(req.params.id);
-    if (!char) return res.status(404).json({ success: false, msg: "Character not found" });
+    if (!char)
+      return res.status(404).json({ success: false, msg: "Character not found" });
 
-    // Extract S3 Key from URL:
-    // Example: https://bucket.s3.region.amazonaws.com/product_images/123-file.png
-    const key = char.imageUrl.split(".com/")[1]; // "product_images/123-file.png"
+    const key = char.imageUrl.split(".com/")[1]; // product_images/filename.png
 
-    // 1️⃣ Delete from S3
     await s3.send(
       new DeleteObjectCommand({
         Bucket: process.env.AWS_BUCKET_NAME_IMAGES,
@@ -102,7 +142,6 @@ app.delete("/characters/:id", async (req, res) => {
       })
     );
 
-    // 2️⃣ Delete from MongoDB
     await Character.findByIdAndDelete(req.params.id);
 
     res.json({ success: true });
@@ -113,7 +152,7 @@ app.delete("/characters/:id", async (req, res) => {
   }
 });
 
-// ----------------------
+// ---------------------------------------------------------
 app.listen(process.env.PORT, () =>
   console.log(`Server running on port ${process.env.PORT}`)
 );
