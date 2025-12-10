@@ -5,6 +5,7 @@ import multer from "multer";
 import dotenv from "dotenv";
 import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
 import Character from "./models/Character.js";
+import { DeleteObjectCommand } from "@aws-sdk/client-s3";
 
 dotenv.config();
 
@@ -81,6 +82,34 @@ app.get("/characters", async (req, res) => {
     res.json({ success: true, characters: chars });
   } catch (err) {
     res.status(500).json({ success: false });
+  }
+});
+
+app.delete("/characters/:id", async (req, res) => {
+  try {
+    const char = await Character.findById(req.params.id);
+    if (!char) return res.status(404).json({ success: false, msg: "Character not found" });
+
+    // Extract S3 Key from URL:
+    // Example: https://bucket.s3.region.amazonaws.com/product_images/123-file.png
+    const key = char.imageUrl.split(".com/")[1]; // "product_images/123-file.png"
+
+    // 1️⃣ Delete from S3
+    await s3.send(
+      new DeleteObjectCommand({
+        Bucket: process.env.AWS_BUCKET_NAME_IMAGES,
+        Key: key,
+      })
+    );
+
+    // 2️⃣ Delete from MongoDB
+    await Character.findByIdAndDelete(req.params.id);
+
+    res.json({ success: true });
+
+  } catch (err) {
+    console.log("Delete Error:", err);
+    res.status(500).json({ success: false, msg: "Server error" });
   }
 });
 
